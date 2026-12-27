@@ -1,11 +1,12 @@
 import { and, eq } from "drizzle-orm";
+import { squareEnvironmentMatches, squarePublicationAllowed } from "../../../domain/integration-availability";
 import { businessDateForTimestamp } from "../../../domain/intraday-sales";
 import { getD1, getDb } from "../../../db";
 import { integrationConnections, integrationLocationMappings, integrationSyncRuns } from "../../../db/schema";
 import { scopeExternalRef, unscopedExternalRef } from "../../../domain/integration-source";
 import { recordAudit } from "../../audit";
 import { ApiError, enforceRateLimit, jsonResponse, } from "../../api";
-import { buildSquareCustomerSearchBody, buildSquareOrderSearchBody, record, records, SQUARE_PROVIDER, squareRequest, squareSha256 } from "../../integrations/square";
+import { buildSquareCustomerSearchBody, buildSquareOrderSearchBody, record, records, SQUARE_PROVIDER, squareReadiness, squareRequest, squareSha256 } from "../../integrations/square";
 import { beginSquareFinancialWindow, normalizeSquareFinancialOrder, requireSquareCurrency, squareFinancialMoney, squareDailyFinancialAmounts, SQUARE_FINANCIAL_VERSION, SQUARE_RETURN_PREFIX } from "../square-financials";
 import { acquireIntegrationSyncLease, releaseIntegrationSyncLease, renewIntegrationSyncLease, requireOwnedIntegrationConnection, sqliteTimestampSeconds } from "../../integrations/connection";
 import { applyOwnerInventoryCosts } from "../../inventory-costs";
@@ -39,6 +40,10 @@ export async function runSync(request: Request, requestId: string, context: Sync
     
     const reason = trigger === "scheduled" || input.reason === "manual" ? "manual" : "auto";
     const connection = await requireOwnedIntegrationConnection(context.organizationId, SQUARE_PROVIDER, typeof input.connectionId === "string" ? input.connectionId : null, { connected: true });
+    const environment = squareReadiness().environment;
+    if (!squareEnvironmentMatches(connection.sourceNamespace, environment)) {
+      throw new ApiError(409, "SQUARE_ENVIRONMENT_CHANGED", "This Square account was authorized for a different environment. Reconnect before synchronizing.");
+    }
     if (reason === "auto") return jsonResponse({ provider: SQUARE_PROVIDER, connectionId: connection.id, skipped: true, nextStep: "Square background refresh is controlled by the automatic sync setting." });
     const lease = await acquireIntegrationSyncLease(context.organizationId, SQUARE_PROVIDER, connection.id);
     if (!lease) return jsonResponse({ provider: SQUARE_PROVIDER, connectionId: connection.id, coalesced: true, nextStep: "This Square seller is already synchronizing." });
@@ -138,7 +143,7 @@ export async function runSync(request: Request, requestId: string, context: Sync
           .bind(context.organizationId, SQUARE_PROVIDER, connection.id, `${SQUARE_FINANCIAL_VERSION}:%`).first<{ count: number }>();
         if (Number(legacy?.count ?? 0)) throw new ApiError(409, "SQUARE_HISTORY_REVIEW_REQUIRED", "Some historical Square orders could not be revalidated. Keep this source in staging and review its history before publication.");
       }
-      const publish = !refreshingHistory && Boolean(connection.promotionAuthorizedAt || connection.dataPromotionStatus === "approved") && unmapped === 0 && !hasMore;
+      const publish = squarePublicationAllowed(connection.sourceNamespace, environment) && !refreshingHistory && Boolean(connection.promotionAuthorizedAt || connection.dataPromotionStatus === "approved") && unmapped === 0 && !hasMore;
       // Prepare owner costs in staging, but publish them with revenue in one snapshot.
       const costCoverage = await applyOwnerInventoryCosts(context.organizationId, connection.id, now, { publishDailyMetrics: false });
       // The shared owner-cost updater preserves archived snapshots but cannot cost a new archived return.
@@ -206,7 +211,7 @@ export async function runSync(request: Request, requestId: string, context: Sync
       }).where(and(eq(integrationConnections.id, connection.id), eq(integrationConnections.organizationId, context.organizationId), eq(integrationConnections.provider, SQUARE_PROVIDER), eq(integrationConnections.syncLeaseOwner, lease.owner), eq(integrationConnections.syncVersion, lease.version))).returning({ id: integrationConnections.id });
       if (!updated) throw new ApiError(409, "INTEGRATION_SYNC_LEASE_LOST", "The Square sync was superseded before it could publish.");
       await recordAudit({ request, requestId, organizationId: context.organizationId, actorUserId: context.userId, action: "integration.data_imported", resourceType: "integration_sync_run", resourceId: runId, details: { provider: SQUARE_PROVIDER, connectionId: connection.id, recordsRead, recordsStaged, orders: records(orderBody.orders).length, products: importedProducts, customers: importedCustomers, payments: importedPayments, inventory: importedInventory, dailyMetrics, productCostAvailable: costCoverage.missingCostLines === 0 } });
-      return jsonResponse({ provider: SQUARE_PROVIDER, connectionId: connection.id, hasMore, run: { id: runId, status: "completed", recordsRead, recordsStaged, duplicatesSkipped: 0, warningCount: unmapped + costCoverage.missingCostLines + Number(hasMore) }, reconciliation: { orders: records(orderBody.orders).length, completedSales: sales.filter(sale => sale.state === "completed" && !sale.id.startsWith(SQUARE_RETURN_PREFIX)).length, openSales: 0, voidedSales: 0, saleLines: importedLines, payments: importedPayments, products: importedProducts, customers: importedCustomers, inventoryBalances: importedInventory, unmappedLocations: unmapped, missingProductCosts: costCoverage.missingCostLines, dailyMetrics }, readyForReview: !hasMore && unmapped === 0, stagingOnly: !publish, dataPromotionEnabled: publish, nextStep: hasMore ? "More Square records remain. Run Sync again to continue the saved import before reviewing or publishing it." : publish ? costCoverage.missingCostLines ? "Square is synchronized. Add the missing unit costs in Inventory to unlock verified margin reporting." : "Square sales, payments, customers, catalog, inventory and owner-managed costs are synchronized." : unmapped ? "Map every Square location, then re-sync." : "Review and approve this Square import, then run one final sync to publish verified sales data." });
+      return jsonResponse({ provider: SQUARE_PROVIDER, connectionId: connection.id, hasMore, run: { id: runId, status: "completed", recordsRead, recordsStaged, duplicatesSkipped: 0, warningCount: unmapped + costCoverage.missingCostLines + Number(hasMore) }, reconciliation: { orders: records(orderBody.orders).length, completedSales: sales.filter(sale => sale.state === "completed" && !sale.id.startsWith(SQUARE_RETURN_PREFIX)).length, openSales: 0, voidedSales: 0, saleLines: importedLines, payments: importedPayments, products: importedProducts, customers: importedCustomers, inventoryBalances: importedInventory, unmappedLocations: unmapped, missingProductCosts: costCoverage.missingCostLines, dailyMetrics }, readyForReview: !hasMore && unmapped === 0, stagingOnly: !publish, dataPromotionEnabled: publish, nextStep: environment === "sandbox" ? "Square sandbox records remain in review and cannot be published as live business results." : hasMore ? "More Square records remain. Run Sync again to continue the saved import before reviewing or publishing it." : publish ? costCoverage.missingCostLines ? "Square is synchronized. Add the missing unit costs in Inventory to unlock verified margin reporting." : "Square sales, payments, customers, catalog, inventory and owner-managed costs are synchronized." : unmapped ? "Map every Square location, then re-sync." : "Review and approve this Square import, then run one final sync to publish verified sales data." });
     } catch (error) {
       const code = error instanceof ApiError ? error.code : "SQUARE_SYNC_FAILED";
       await getDb().update(integrationSyncRuns).set({ status: "failed", errorCode: code, completedAt: new Date() }).where(eq(integrationSyncRuns.id, runId));

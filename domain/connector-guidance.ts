@@ -22,7 +22,7 @@ export type Connector = ConnectionEvidence & {
   name: string;
   category: string;
   availability: string;
-  providerReadiness: null | { credentialsConfigured: boolean; mode: string; liveDataEligible?: boolean; ledgerImportEnabled?: boolean };
+  providerReadiness: null | { credentialsConfigured: boolean; mode: string; environment?: string; liveDataEligible?: boolean; ledgerImportEnabled?: boolean };
   connections?: readonly ConnectionEvidence[];
 };
 
@@ -94,7 +94,7 @@ export function connectorHealth(provider: Connector, options: HealthOptions = {}
   if (!ready.credentialsConfigured) return result("setup_required", "Temporarily unavailable", "warning", "The provider connection is unavailable. Your saved records are unchanged.", "review_connection", "Review connection");
   if (isSlack) return result("channel_authorized", "Channel authorized", "success", "One Slack channel is authorized. Vanteloq cannot read conversations or files. Automatic alerts are not enabled.", "view_channel", "View channel settings");
   if (ready.ledgerImportEnabled === false) return result("verification_only", "Company verified only", "neutral", "The company is authorized. Ledger imports are not enabled, so this connection does not populate BookLoQ or business reports.", "review_connection", "Review connection");
-  if (provider.reportingEnvironment === "sandbox" || /(?:^|_)(?:sandbox|development|test)(?:_|$)/i.test(ready.mode)) return result("test_only", "Test data only", "info", "This account uses test data. It is excluded from live business results.", "review_connection", "Review test account");
+  if (provider.reportingEnvironment === "sandbox" || (provider.id === "square" && ready.environment === "sandbox") || /(?:^|_)(?:sandbox|development|test)(?:_|$)/i.test(ready.mode)) return result("test_only", "Test data only", "info", "This account uses test data. It is excluded from live business results.", "review_connection", "Review test account");
   if (provider.reportingEnvironment === "unverified") return result("eligibility_required", "Account review required", "warning", "This account has not been verified for production reporting. Review its environment and source records first.", "review_connection", "Review account");
   const automatic = provider.automaticSync;
   if (provider.syncActive || (automatic?.enabled && ["running", "backfilling", "waiting"].includes(automatic.status))) {

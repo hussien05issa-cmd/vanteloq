@@ -10,7 +10,7 @@ import { ApiError, handleApi, jsonResponse, requireSameOrigin } from "../../../.
 import { recordAudit } from "../../../../server/audit";
 import { effectivePermissions, requirePermission } from "../../../../server/permissions";
 import { integrationCatalog, preSyncControls } from "../../../integration-catalog";
-import { customerIntegrationAvailability } from "../../../../domain/integration-availability";
+import { customerIntegrationAvailability, squarePublicationAllowed, squareSourceEnvironment } from "../../../../domain/integration-availability";
 import { getInternalAccessGrant } from "../../../../server/internal-access";
 import { lightspeedReadiness } from "../../../../server/integrations/lightspeed";
 import { lightspeedRReadiness } from "../../../../server/integrations/lightspeed-r";
@@ -223,7 +223,8 @@ export async function GET(request: Request) {
           const sample = matchingSample(connection);
           const evidence = evidenceByConnection.get(connection.id);
           const syncActive = Boolean(connection.syncLeaseOwner && connection.syncLeaseExpiresAt && connection.syncLeaseExpiresAt.getTime() > Date.now());
-          const health = connectorHealth({ ...provider, ...connection, id: provider.id, providerReadiness,
+          const squareEnvironment = provider.id === "square" ? squareSourceEnvironment(connection.sourceNamespace) : null;
+          const health = connectorHealth({ ...provider, ...connection, id: provider.id, providerReadiness, ...(squareEnvironment ? { reportingEnvironment: squareEnvironment } : {}),
             lastSuccessfulSyncAt: connection.lastSuccessfulSyncAt?.toISOString() ?? null, syncActive, automaticSync: scheduleStatus(provider.id, connection.id) });
           const dataReadiness = buildConnectionDataReadiness({ connectionId: connection.id, commerceImplemented: hasCanonicalCommerceMapping(provider.id),
             authorised: connection.status === "connected" && health.state !== "reauthorize",
@@ -239,7 +240,7 @@ export async function GET(request: Request) {
           lastErrorCode: connection.lastErrorCode,
           connectedAt: connection.connectedAt?.toISOString() ?? null,
           dataPromotionStatus: connection.dataPromotionStatus,
-          reportingEnvironment: provider.id === MONERIS_PROVIDER ? connection.sourceNamespace?.startsWith("production:") ? "production" as const : connection.sourceNamespace?.startsWith("sandbox:") ? "sandbox" as const : "unverified" as const : null,
+          reportingEnvironment: provider.id === MONERIS_PROVIDER ? connection.sourceNamespace?.startsWith("production:") ? "production" as const : connection.sourceNamespace?.startsWith("sandbox:") ? "sandbox" as const : "unverified" as const : squareEnvironment,
           syncActive: Boolean(connection.syncLeaseOwner && connection.syncLeaseExpiresAt && connection.syncLeaseExpiresAt.getTime() > Date.now()),
           resourceSelectionVersion: connection.resourceSelectionVersion,
           resourceSelections: selections.map((selection) => ({
@@ -352,6 +353,9 @@ export async function POST(request: Request) {
         excluded: true, connectionId: connection.id, recordsRetained: true,
         nextStep: "This account is excluded from business reporting. Its connection and records are retained. Review and approve its data to include it again.",
       });
+    }
+    if (connection.provider === "square" && !squarePublicationAllowed(connection.sourceNamespace, squareReadiness().environment)) {
+      throw new ApiError(409, "SQUARE_PRODUCTION_REQUIRED", "Square sandbox records cannot be approved for business reporting. Connect and review a production seller account.");
     }
     if (connection.provider === MONERIS_PROVIDER && !connection.sourceNamespace?.startsWith("production:")) {
       throw new ApiError(409, "MONERIS_PRODUCTION_REQUIRED", "Sandbox or unverified Moneris records cannot be approved for business reporting. Connect and review a production merchant account.");

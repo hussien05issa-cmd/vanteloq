@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { customerIntegrationAvailability, hasConnectionAttention, PREVIEW_INTEGRATION_IDS } from "../domain/integration-availability.ts";
+import { customerIntegrationAvailability, hasConnectionAttention, PREVIEW_INTEGRATION_IDS, squareEnvironmentMatches, squarePublicationAllowed, squareSourceEnvironment } from "../domain/integration-availability.ts";
 import { aggregateConnectionStatus } from "../domain/integration-source.ts";
 import { connectorNextStep } from "../domain/connector-guidance.ts";
 import { documentPipelineLabel } from "../domain/document-pipeline-labels.ts";
 import { integrationCatalog, integrationPublicStatus } from "../app/integration-catalog.ts";
 
-const readiness = { credentialsConfigured: true, mode: "production", liveDataEligible: true };
+const readiness = { credentialsConfigured: true, mode: "production", environment: "production", liveDataEligible: true };
 const provider = (id: string) => ({ id, availability: "credentials_required", providerReadiness: readiness });
 
 test("a healthy account cannot hide a failed sibling behind a connected provider summary", () => {
@@ -33,6 +33,31 @@ test("verified R-Series and Square connectors are public while missing configura
     assert.deepEqual(customerIntegrationAvailability(provider(id)), { comingSoon: false, canStartConnection: true, previewAccess: false });
     assert.equal(customerIntegrationAvailability({ ...provider(id), providerReadiness: null }).canStartConnection, false);
   }
+});
+
+test("Square sandbox readiness is preview-only, and environment-bound records cannot cross hosts or publish sandbox facts", () => {
+  const square = provider("square");
+  for (const environment of ["sandbox", undefined, "unverified"]) {
+    const input = { ...square, providerReadiness: { ...readiness, mode: "read_only_staged_sync", environment } };
+    assert.equal(customerIntegrationAvailability(input).canStartConnection, false);
+    assert.equal(customerIntegrationAvailability(input).comingSoon, true);
+    assert.equal(customerIntegrationAvailability(input, true).previewAccess, true);
+  }
+  assert.equal(customerIntegrationAvailability(square).canStartConnection, true);
+  assert.equal(squareSourceEnvironment("sandbox:abc"), "sandbox");
+  assert.equal(squareSourceEnvironment("production:abc"), "production");
+  assert.equal(squareSourceEnvironment("legacy"), null);
+  assert.equal(squareEnvironmentMatches("sandbox:abc", "production"), false);
+  assert.equal(squareEnvironmentMatches("production:abc", "sandbox"), false);
+  assert.equal(squareEnvironmentMatches("sandbox:abc", "sandbox"), true);
+  assert.equal(squareEnvironmentMatches("legacy", "sandbox"), false);
+  assert.equal(squarePublicationAllowed("sandbox:abc", "production"), false);
+  assert.equal(squarePublicationAllowed("sandbox:abc", "sandbox"), false);
+  assert.equal(squarePublicationAllowed("production:abc", "sandbox"), false);
+  assert.equal(squarePublicationAllowed("production:abc", "production"), true);
+  assert.equal(squarePublicationAllowed("legacy", "sandbox"), false);
+  // Compatibility: the historical production namespace audit is separate from this guard.
+  assert.equal(squarePublicationAllowed("legacy", "production"), true);
 });
 
 test("Plaid follows real production eligibility, not merely configured credentials", () => {
