@@ -7,7 +7,7 @@ const syncedAt = "2026-09-25T11:55:00Z";
 const provider: Connector = {
   id: "square", name: "Square", category: "Point of sale", availability: "credentials_required",
   status: "connected", dataPromotionStatus: "approved", lastSuccessfulSyncAt: syncedAt,
-  providerReadiness: { credentialsConfigured: true, mode: "production", liveDataEligible: true },
+  providerReadiness: { credentialsConfigured: true, mode: "production", environment: "production", liveDataEligible: true },
 };
 const schedule = { configured: true, healthy: true, enabled: true, status: "completed", lastErrorCode: null, intervalMinutes: 15 };
 const health = (changes: Partial<Connector> = {}) => connectorHealth({ ...provider, ...changes }, { now });
@@ -56,6 +56,7 @@ test("expired authorization offers reconnection rather than a misleading import 
 
 test("test, unverified and verification-only accounts do not gain live-report status", () => {
   assert.equal(health({ reportingEnvironment: "sandbox" }).state, "test_only");
+  assert.equal(health({ providerReadiness: { credentialsConfigured: true, mode: "read_only_staged_sync", environment: "sandbox" } }).state, "test_only");
   assert.equal(connectorNextStep({ ...provider, reportingEnvironment: "sandbox" }, true, true).stage, "Test data only");
   assert.equal(health({ reportingEnvironment: "unverified" }).state, "eligibility_required");
   assert.equal(health({ providerReadiness: { credentialsConfigured: true, mode: "production", liveDataEligible: false } }).state, "eligibility_required");

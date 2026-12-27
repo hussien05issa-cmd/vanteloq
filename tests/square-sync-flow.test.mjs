@@ -32,7 +32,7 @@ test("Square imports resume without publishing partial data or counting tax as r
       DB: database, ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
       SUPABASE_URL: registerSupabaseTestServer(authServer.address().port), SUPABASE_PUBLISHABLE_KEY: "test-publishable-key",
       SQUARE_APPLICATION_ID: "square-test", SQUARE_APPLICATION_SECRET: "square-fixture-secret",
-      SQUARE_REDIRECT_URI: `${origin}/api/v1/integrations/square/callback`, SQUARE_ENV: "sandbox",
+      SQUARE_REDIRECT_URI: `${origin}/api/v1/integrations/square/callback`, SQUARE_ENV: "production", // Synthetic fixture; every Square request below is intercepted.
       INTEGRATION_ENCRYPTION_KEY: Buffer.from(new Uint8Array(32)).toString("base64"),
     };
     const dispatch = (path, body, cookie = "") => {
@@ -81,7 +81,8 @@ test("Square imports resume without publishing partial data or counting tax as r
     });
     globalThis.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.hostname !== "connect.squareupsandbox.com") return originalFetch(input, init);
+      if (url.hostname === "connect.squareupsandbox.com") throw new Error("Sandbox traffic is not part of this synthetic production-host fixture");
+      if (url.hostname !== "connect.squareup.com") return originalFetch(input, init);
       if (url.pathname === "/oauth2/token") return Response.json({
         access_token: "fixture-access", refresh_token: "fixture-refresh", merchant_id: "seller-one",
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
@@ -115,6 +116,11 @@ test("Square imports resume without publishing partial data or counting tax as r
       }
       throw new Error(`Unexpected Square fixture request: ${url.pathname}`);
     };
+    environment.SQUARE_ENV = "sandbox";
+    const deniedSandbox = await dispatch("/api/v1/integrations/square/authorize", providerPrivacyAcceptance(true));
+    assert.equal(deniedSandbox.status, 403);
+    assert.equal((await deniedSandbox.json()).error.code, "INTEGRATION_COMING_SOON");
+    environment.SQUARE_ENV = "production";
     const authorize = await dispatch("/api/v1/integrations/square/authorize", providerPrivacyAcceptance(true));
     assert.equal(authorize.status, 200, await authorize.clone().text());
     const authorization = await authorize.json();
@@ -125,6 +131,12 @@ test("Square imports resume without publishing partial data or counting tax as r
     const connectionId = authorization.connectionId;
     const sync = () => dispatch("/api/v1/integrations/square/sync", { connectionId, reason: "manual" });
     const connection = () => database.prepare("SELECT * FROM integration_connections WHERE id = ?").bind(connectionId).first();
+    assert.match((await connection()).source_namespace, /^production:/);
+    environment.SQUARE_ENV = "sandbox";
+    const environmentMismatch = await sync();
+    assert.equal(environmentMismatch.status, 409);
+    assert.equal((await environmentMismatch.json()).error.code, "SQUARE_ENVIRONMENT_CHANGED");
+    environment.SQUARE_ENV = "production";
     const metrics = () => database.prepare("SELECT * FROM daily_business_metrics WHERE source_connection_id = ? ORDER BY business_date").bind(connectionId).all();
     const first = await sync();
     assert.equal(first.status, 200, await first.clone().text());
@@ -146,6 +158,11 @@ test("Square imports resume without publishing partial data or counting tax as r
     const checkpoint = JSON.parse((await connection()).last_sync_cursor);
     assert.equal(checkpoint.watermark, orderRequests[0].query.filter.date_time_filter.updated_at.end_at);
     await database.prepare("UPDATE commerce_products SET owner_cost_cents = 2000, owner_cost_source = 'manual' WHERE connection_id = ?").bind(connectionId).run();
+    environment.SQUARE_ENV = "sandbox";
+    const sandboxApproval = await dispatch("/api/v1/integrations", { action: "approve_data", connectionId, confirmed: true });
+    assert.equal(sandboxApproval.status, 409);
+    assert.equal((await sandboxApproval.json()).error.code, "SQUARE_PRODUCTION_REQUIRED");
+    environment.SQUARE_ENV = "production";
     const approved = await dispatch("/api/v1/integrations", { action: "approve_data", connectionId, confirmed: true });
     assert.equal(approved.status, 200, await approved.clone().text());
     updatedOrder = true;

@@ -1,3 +1,4 @@
+import { squareEnvironmentMatches } from "../../../../../../domain/integration-availability";
 import { requireOAuthBrowser } from "../../../../../../server/integrations/oauth-browser";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { getDb } from "../../../../../../db";
@@ -5,7 +6,7 @@ import { integrationConnections, integrationLocationMappings, integrationOAuthSt
 import { recordAudit } from "../../../../../../server/audit";
 import type { AccessContext } from "../../../../../../server/authorization";
 import { ApiError, handleApi } from "../../../../../../server/api";
-import { exchangeSquareCode, fetchSquareLocations, fetchSquareMerchant, saveSquareTokens, SQUARE_API_VERSION, SQUARE_PROVIDER, SQUARE_READ_SCOPES, squareSha256 } from "../../../../../../server/integrations/square";
+import { exchangeSquareCode, fetchSquareLocations, fetchSquareMerchant, saveSquareTokens, SQUARE_API_VERSION, SQUARE_PROVIDER, SQUARE_READ_SCOPES, squareReadiness, squareSha256 } from "../../../../../../server/integrations/square";
 import { requirePermission } from "../../../../../../server/permissions";
 
 function returnUrl(request: Request, status: "connected" | "declined" | "failed") { return new URL(`/?integration=square&connection=${status}`, new URL(request.url).origin).toString(); }
@@ -32,7 +33,7 @@ export async function GET(request: Request) {
     const [consumed] = await getDb().update(integrationOAuthStates).set({ consumedAt: now }).where(and(eq(integrationOAuthStates.stateHash, stateHash), eq(integrationOAuthStates.provider, SQUARE_PROVIDER), isNull(integrationOAuthStates.consumedAt), gt(integrationOAuthStates.expiresAt, now))).returning({ stateHash: integrationOAuthStates.stateHash });
     if (!consumed) throw new ApiError(400, "SQUARE_STATE_INVALID", "The Square connection attempt expired or was already used.");
     const connectionId = stored.connectionId;
-    const [pending] = await getDb().select({ id: integrationConnections.id }).from(integrationConnections).where(and(
+    const [pending] = await getDb().select({ id: integrationConnections.id, sourceNamespace: integrationConnections.sourceNamespace }).from(integrationConnections).where(and(
       eq(integrationConnections.id, connectionId), eq(integrationConnections.organizationId, context.organizationId),
       eq(integrationConnections.provider, SQUARE_PROVIDER), eq(integrationConnections.status, "pending"),
     )).limit(1);
@@ -47,14 +48,18 @@ export async function GET(request: Request) {
     }
     let finalized = false;
     try {
+      if (!squareEnvironmentMatches(pending.sourceNamespace, squareReadiness().environment)) {
+        throw new ApiError(409, "SQUARE_ENVIRONMENT_CHANGED", "The Square connection environment changed. Start a new authorization.");
+      }
       const token = await exchangeSquareCode(code);
       await saveSquareTokens(context.organizationId, connectionId, token);
       const merchant = await fetchSquareMerchant(context.organizationId, connectionId);
       if (String(merchant.id ?? "") !== token.merchantId) throw new ApiError(409, "SQUARE_MERCHANT_CHANGED", "Square returned a different seller than the authorized token.");
-      const [existing] = await getDb().select({ id: integrationConnections.id }).from(integrationConnections).where(and(
+      const existingAccounts = await getDb().select({ id: integrationConnections.id, sourceNamespace: integrationConnections.sourceNamespace }).from(integrationConnections).where(and(
         eq(integrationConnections.organizationId, context.organizationId), eq(integrationConnections.provider, SQUARE_PROVIDER),
         eq(integrationConnections.externalAccountRef, token.merchantId), eq(integrationConnections.status, "connected"),
-      )).limit(1);
+      ));
+      const existing = existingAccounts.find(account => squareEnvironmentMatches(account.sourceNamespace, squareReadiness().environment));
       if (existing && existing.id !== connectionId) {
         await getDb().delete(integrationSecrets).where(eq(integrationSecrets.connectionId, connectionId));
         await getDb().delete(integrationConnections).where(and(eq(integrationConnections.id, connectionId), eq(integrationConnections.status, "pending")));
